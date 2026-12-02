@@ -14,3 +14,7 @@ out/
 
 # OS
 .DS_Store
+
+# 개인 개발 도구 설정 (로컬에서만 사용)
+CLAUDE.md
+.claude/
