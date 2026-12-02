@@ -107,7 +107,9 @@ GitHub Actions 러너에서 5회 측정한 중앙값이다. [상세](docs/experi
 
 주문 수량 2. 정상이라면 재고 차감은 2(①②), 0(③)이어야 한다. [상세](docs/experiments.md#실험-2-같은-이벤트를-두-번-소비하면)
 
-| 방식 | ① 중복 전달 | ② 결과 전송 실패 후 재전달 | ③ 거절 후 재고가 풀린 뒤 재전달 |
+시나리오: ① 같은 이벤트가 두 번 전달됨, ② 결과 전송이 실패해 재전달됨, ③ 재고 부족으로 거절된 주문이 재고가 풀린 뒤 다시 전달됨
+
+| 방식 | ① | ② | ③ |
 |---|---|---|---|
 | 기록 없이 차감 | 차감 **4** | 차감 **4** | 예약됨 → 재고 **누수** |
 | 예약 기록 UNIQUE만 | 차감 2, 재시도 소진 | 결과 이벤트 **0건**, 주문 영구 PENDING | 예약됨 → 재고 **누수** |
@@ -130,36 +132,97 @@ GitHub Actions 러너에서 5회 측정한 중앙값이다. [상세](docs/experi
 
 ## 기술별로 푼 문제
 
-각 항목은 문제, 해결, 코드, 결정, 검증 순서로 정리했다.
+각 항목은 문제, 해결, 코드, 결정 번호, 검증한 테스트 순서로 정리했다.
 
 ### JPA / PostgreSQL
 
-| 문제 | 해결 | 코드 | 결정 | 검증 |
-|---|---|---|---|---|
-| 동시 예약의 lost update와 초과 판매 | `PESSIMISTIC_WRITE`(`FOR NO KEY UPDATE`)로 재고 행을 잠근다 | [`StockRepository`](stock-service/src/main/java/io/github/hbyun94/stock/domain/StockRepository.java), [`OrderReservationService`](stock-service/src/main/java/io/github/hbyun94/stock/application/OrderReservationService.java) | D-024 | 실험 1, [`LostUpdateTest`](stock-service/src/test/java/io/github/hbyun94/stock/domain/LostUpdateTest.java) |
-| 락을 쥔 트랜잭션이 느려지면 대기자가 커넥션을 붙잡고 쌓인다 | 락 대기 3초 상한(`SET LOCAL lock_timeout`), 초과 시 롤백 후 재시도 | `findByProductIdForReservation` | D-047 | [`ReservationLockTimeoutTest`](stock-service/src/test/java/io/github/hbyun94/stock/application/ReservationLockTimeoutTest.java) |
-| 출고 확정이 예약 처리와 같은 행을 동시에 바꾼다 | 예약 행 → 재고 행 순서로 잠근다(교착 없음) | [`StockService`](stock-service/src/main/java/io/github/hbyun94/stock/application/StockService.java) | D-048 | [`StockConfirmConcurrencyTest`](stock-service/src/test/java/io/github/hbyun94/stock/application/StockConfirmConcurrencyTest.java): 락이 없으면 재고 60이 88이 된다 |
-| 예약과 확정의 분리, 중복 확정 방지 | 주문별 예약 행(`order_id UNIQUE`)의 상태 전이(RESERVED → CONFIRMED/RELEASED) | [`StockReservation`](stock-service/src/main/java/io/github/hbyun94/stock/domain/StockReservation.java) | D-006, D-009 | [`StockReservationTest`](stock-service/src/test/java/io/github/hbyun94/stock/domain/StockReservationTest.java) |
-| 여러 발행기가 같은 Outbox 행을 보내면 안 된다 | `FOR UPDATE SKIP LOCKED`로 행을 나눠 잡는다 | [`OutboxEventRepository`](order-service/src/main/java/io/github/hbyun94/order/outbox/OutboxEventRepository.java) | D-038 | [`OutboxRelayTest`](order-service/src/test/java/io/github/hbyun94/order/outbox/OutboxRelayTest.java) |
-| 스키마와 엔티티 불일치 | Flyway가 스키마를 만들고, Hibernate는 `ddl-auto: validate`로 검사만 한다 | `db/migration` | D-010 | 모든 통합 테스트 |
+**동시 예약의 lost update와 초과 판매**
+- 해결: `PESSIMISTIC_WRITE`(`FOR NO KEY UPDATE`)로 재고 행을 잠근다
+- 코드: [`StockRepository`](stock-service/src/main/java/io/github/hbyun94/stock/domain/StockRepository.java), [`OrderReservationService`](stock-service/src/main/java/io/github/hbyun94/stock/application/OrderReservationService.java)
+- 결정: D-024
+- 검증: 실험 1, [`LostUpdateTest`](stock-service/src/test/java/io/github/hbyun94/stock/domain/LostUpdateTest.java)
+
+**락을 쥔 트랜잭션이 느려지면 대기자가 커넥션을 붙잡고 쌓인다**
+- 해결: 락 대기 3초 상한(`SET LOCAL lock_timeout`), 초과 시 롤백 후 재시도
+- 코드: `findByProductIdForReservation`
+- 결정: D-047
+- 검증: [`ReservationLockTimeoutTest`](stock-service/src/test/java/io/github/hbyun94/stock/application/ReservationLockTimeoutTest.java)
+
+**출고 확정이 예약 처리와 같은 행을 동시에 바꾼다**
+- 해결: 예약 행 → 재고 행 순서로 잠근다(교착 없음)
+- 코드: [`StockService`](stock-service/src/main/java/io/github/hbyun94/stock/application/StockService.java)
+- 결정: D-048
+- 검증: [`StockConfirmConcurrencyTest`](stock-service/src/test/java/io/github/hbyun94/stock/application/StockConfirmConcurrencyTest.java) (락을 빼면 재고 60이 88이 된다)
+
+**예약과 확정의 분리, 중복 확정 방지**
+- 해결: 주문별 예약 행(`order_id UNIQUE`)의 상태 전이(RESERVED → CONFIRMED/RELEASED)
+- 코드: [`StockReservation`](stock-service/src/main/java/io/github/hbyun94/stock/domain/StockReservation.java)
+- 결정: D-006, D-009
+- 검증: [`StockReservationTest`](stock-service/src/test/java/io/github/hbyun94/stock/domain/StockReservationTest.java)
+
+**여러 발행기가 같은 Outbox 행을 보내면 안 된다**
+- 해결: `FOR UPDATE SKIP LOCKED`로 행을 나눠 잡는다
+- 코드: [`OutboxEventRepository`](order-service/src/main/java/io/github/hbyun94/order/outbox/OutboxEventRepository.java)
+- 결정: D-038
+- 검증: [`OutboxRelayTest`](order-service/src/test/java/io/github/hbyun94/order/outbox/OutboxRelayTest.java)
+
+**스키마와 엔티티 불일치**
+- 해결: Flyway가 스키마를 만들고, Hibernate는 `ddl-auto: validate`로 검사만 한다
+- 코드: `db/migration`
+- 결정: D-010
+- 검증: 모든 통합 테스트
 
 ### Kafka
 
-| 문제 | 해결 | 코드 | 결정 | 검증 |
-|---|---|---|---|---|
-| 같은 상품 주문의 처리 순서 | `order.created`의 키를 상품 ID로 둔다(같은 파티션, 순서 유지) | [`OutboxOrderEvents`](order-service/src/main/java/io/github/hbyun94/order/messaging/OutboxOrderEvents.java) | D-027 | [`OrderCreatedOutboxTest`](order-service/src/test/java/io/github/hbyun94/order/messaging/OrderCreatedOutboxTest.java) |
-| 같은 이벤트의 중복 소비 | 재고 쪽은 주문별 결정 기록(`order_event_result` PK), 주문 쪽은 상태 기반 멱등 | [`OrderReservationService`](stock-service/src/main/java/io/github/hbyun94/stock/application/OrderReservationService.java), [`Order`](order-service/src/main/java/io/github/hbyun94/order/domain/Order.java) | D-033, D-034 | 실험 2 |
-| 커밋 후 발행 실패로 이벤트 유실 | Transactional Outbox, 500ms 폴링 발행기, 최소 한 번 발행 | [`OutboxRelay`](order-service/src/main/java/io/github/hbyun94/order/outbox/OutboxRelay.java) | D-036, D-037 | 실험 3, [`ResultEventOutageTest`](stock-service/src/test/java/io/github/hbyun94/stock/messaging/ResultEventOutageTest.java) |
-| 재고 부족 시 주문 정리 | 실패 이벤트로 주문을 CANCELLED 처리(보상) | [`StockResultListener`](order-service/src/main/java/io/github/hbyun94/order/messaging/StockResultListener.java) | D-030 | [`StockResultListenerTest`](order-service/src/test/java/io/github/hbyun94/order/messaging/StockResultListenerTest.java) |
-| 처리 실패 메시지가 로그만 남기고 버려진다 | 같은 자리에서 지수 백오프 재시도(순서 유지) 후 `<토픽>.dlt`. 다시 해도 같은 실패(깨진 JSON, 필수 값 누락, 없는 주문)는 즉시 DLT | [`KafkaErrorHandlingConfig`](stock-service/src/main/java/io/github/hbyun94/stock/messaging/KafkaErrorHandlingConfig.java) | D-042 ~ D-046 | [`OrderCreatedRetryDltTest`](stock-service/src/test/java/io/github/hbyun94/stock/messaging/OrderCreatedRetryDltTest.java), [`StockResultRetryDltTest`](order-service/src/test/java/io/github/hbyun94/order/messaging/StockResultRetryDltTest.java) |
+**같은 상품 주문의 처리 순서**
+- 해결: `order.created`의 키를 상품 ID로 둔다(같은 파티션, 순서 유지)
+- 코드: [`OutboxOrderEvents`](order-service/src/main/java/io/github/hbyun94/order/messaging/OutboxOrderEvents.java)
+- 결정: D-027
+- 검증: [`OrderCreatedOutboxTest`](order-service/src/test/java/io/github/hbyun94/order/messaging/OrderCreatedOutboxTest.java)
+
+**같은 이벤트의 중복 소비**
+- 해결: 재고 쪽은 주문별 결정 기록(`order_event_result` PK), 주문 쪽은 상태 기반 멱등
+- 코드: [`OrderReservationService`](stock-service/src/main/java/io/github/hbyun94/stock/application/OrderReservationService.java), [`Order`](order-service/src/main/java/io/github/hbyun94/order/domain/Order.java)
+- 결정: D-033, D-034
+- 검증: 실험 2
+
+**커밋 후 발행 실패로 이벤트 유실**
+- 해결: Transactional Outbox, 500ms 폴링 발행기, 최소 한 번 발행
+- 코드: [`OutboxRelay`](order-service/src/main/java/io/github/hbyun94/order/outbox/OutboxRelay.java)
+- 결정: D-036, D-037
+- 검증: 실험 3, [`ResultEventOutageTest`](stock-service/src/test/java/io/github/hbyun94/stock/messaging/ResultEventOutageTest.java)
+
+**재고 부족 시 주문 정리**
+- 해결: 실패 이벤트로 주문을 CANCELLED 처리(보상)
+- 코드: [`StockResultListener`](order-service/src/main/java/io/github/hbyun94/order/messaging/StockResultListener.java)
+- 결정: D-030
+- 검증: [`StockResultListenerTest`](order-service/src/test/java/io/github/hbyun94/order/messaging/StockResultListenerTest.java)
+
+**처리 실패 메시지가 로그만 남기고 버려진다**
+- 해결: 같은 자리에서 지수 백오프 재시도(순서 유지) 후 `<토픽>.dlt`. 다시 해도 같은 실패(깨진 JSON, 필수 값 누락, 없는 주문)는 즉시 DLT
+- 코드: [`KafkaErrorHandlingConfig`](stock-service/src/main/java/io/github/hbyun94/stock/messaging/KafkaErrorHandlingConfig.java)
+- 결정: D-042 ~ D-046
+- 검증: [`OrderCreatedRetryDltTest`](stock-service/src/test/java/io/github/hbyun94/stock/messaging/OrderCreatedRetryDltTest.java), [`StockResultRetryDltTest`](order-service/src/test/java/io/github/hbyun94/order/messaging/StockResultRetryDltTest.java)
 
 ### Redis
 
-| 문제 | 해결 | 코드 | 결정 | 검증 |
-|---|---|---|---|---|
-| 같은 주문 요청이 두 번 들어온다(재시도, 더블 클릭) | `Idempotency-Key`를 `SET NX EX`로 선점한다. 처리 중이면 409와 `Retry-After`, 완료면 처음 응답을 그대로 돌려준다. 다른 내용으로 키를 재사용하면 422(요청 지문 SHA-256 비교) | [`IdempotencyStore`](order-service/src/main/java/io/github/hbyun94/order/idempotency/IdempotencyStore.java), [`OrderService`](order-service/src/main/java/io/github/hbyun94/order/application/OrderService.java) | D-018 ~ D-023 | [`OrderControllerTest`](order-service/src/test/java/io/github/hbyun94/order/web/OrderControllerTest.java), [`IdempotencyStoreTest`](order-service/src/test/java/io/github/hbyun94/order/idempotency/IdempotencyStoreTest.java) |
-| Redis가 죽어도 중복 주문은 막아야 한다 | DB의 `UNIQUE(idempotency_key)`가 최후 방어선이다 | `orders` 테이블 | D-019, D-023 | [`OrderServiceRedisDownTest`](order-service/src/test/java/io/github/hbyun94/order/application/OrderServiceRedisDownTest.java) |
-| 분산 락과 DB 락 비교 | Redisson `RLock`(락 → 트랜잭션 → 커밋 → 해제). 비교 후 채택하지 않았다 | [`RedisDistributedLockStockReservationStrategy`](stock-service/src/main/java/io/github/hbyun94/stock/application/reservation/RedisDistributedLockStockReservationStrategy.java) | D-014, D-015, D-024 | 실험 1 |
+**같은 주문 요청이 두 번 들어온다(재시도, 더블 클릭)**
+- 해결: `Idempotency-Key`를 `SET NX EX`로 선점한다. 처리 중이면 409와 `Retry-After`, 완료면 처음 응답을 그대로 돌려준다. 다른 내용으로 키를 재사용하면 422(요청 지문 SHA-256 비교)
+- 코드: [`IdempotencyStore`](order-service/src/main/java/io/github/hbyun94/order/idempotency/IdempotencyStore.java), [`OrderService`](order-service/src/main/java/io/github/hbyun94/order/application/OrderService.java)
+- 결정: D-018 ~ D-023
+- 검증: [`OrderControllerTest`](order-service/src/test/java/io/github/hbyun94/order/web/OrderControllerTest.java), [`IdempotencyStoreTest`](order-service/src/test/java/io/github/hbyun94/order/idempotency/IdempotencyStoreTest.java)
+
+**Redis가 죽어도 중복 주문은 막아야 한다**
+- 해결: DB의 `UNIQUE(idempotency_key)`가 최후 방어선이다
+- 코드: `orders` 테이블
+- 결정: D-019, D-023
+- 검증: [`OrderServiceRedisDownTest`](order-service/src/test/java/io/github/hbyun94/order/application/OrderServiceRedisDownTest.java)
+
+**분산 락과 DB 락 비교**
+- 해결: Redisson `RLock`(락 → 트랜잭션 → 커밋 → 해제). 비교 후 채택하지 않았다
+- 코드: [`RedisDistributedLockStockReservationStrategy`](stock-service/src/main/java/io/github/hbyun94/stock/application/reservation/RedisDistributedLockStockReservationStrategy.java)
+- 결정: D-014, D-015, D-024
+- 검증: 실험 1
 
 ---
 
@@ -241,12 +304,10 @@ curl -X POST localhost:8081/orders -H 'Content-Type: application/json' -H 'Idemp
 
 API 요약:
 
-| 메서드 | 경로 | 설명 |
-|---|---|---|
-| POST | `:8081/orders` | 주문. `Idempotency-Key` 헤더 필수. 201, 같은 키 재요청은 처음 응답 반환, 처리 중이면 409, 다른 내용으로 키 재사용은 422 |
-| GET | `:8081/orders/{orderId}` | 주문 조회(PENDING / RESERVED / CANCELLED) |
-| POST | `:8082/reservations/{orderId}/confirm` | 출고 확정. 이미 확정·해제됐으면 409, 예약이 없으면 404 |
-| POST | `:8082/reservations/{orderId}/release` | 예약 해제(가용 재고 복원) |
+- `POST :8081/orders`: 주문. `Idempotency-Key` 헤더 필수. 201, 같은 키 재요청은 처음 응답 반환, 처리 중이면 409, 다른 내용으로 키 재사용은 422
+- `GET :8081/orders/{orderId}`: 주문 조회(PENDING / RESERVED / CANCELLED)
+- `POST :8082/reservations/{orderId}/confirm`: 출고 확정. 이미 확정·해제됐으면 409, 예약이 없으면 404
+- `POST :8082/reservations/{orderId}/release`: 예약 해제(가용 재고 복원)
 
 ---
 
